@@ -1,0 +1,8 @@
+.env
+.env.*
+*.key
+*.pem
+node_modules/
+state/
+*.log
+*.state.json
