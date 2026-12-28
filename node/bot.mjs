@@ -28,9 +28,9 @@ const DEFAULT_SYMBOLS = [
   'DOGE-PERP.HYPERLIQUID',
 ];
 
-// Strategy & risk constants tuned for MPPM(gamma = 10)
-const WEIGHT_CARRY = 0.45;
-const WEIGHT_MOMENTUM = 0.55;
+// Strategy & risk constants tuned for MPPM(gamma = 10) with passive maker execution
+const WEIGHT_CARRY = 0.50;
+const WEIGHT_MOMENTUM = 0.50;
 const HARD_MAX_GROSS_LEVERAGE = 0.80;
 const HARD_MAX_ORDER_FRAC = 0.18; // Strictly below predicted.gg's 25% per-order limit
 const DAILY_DRAWDOWN_LIMIT = 0.015; // -1.5% from UTC-day open equity -> flatten until next UTC day
@@ -38,12 +38,20 @@ const PEAK_DRAWDOWN_LIMIT = 0.030; // -3.0% from peak equity -> flatten until ne
 const TARGET_LEGS_PER_SIDE = 2; // Top-2 longs + bottom-2 shorts for balanced diversification
 const RAMP_TRANCHES = 3; // 4 legs * 3 tranches = 12 fills cleanly above window_fills >= 10
 const MIN_FILLS_TARGET = 12;
-const RAMP_COOLDOWN_MS = 10 * 60 * 1000; // 10 min between ramp tranches
-const STEADY_COOLDOWN_MS = 25 * 60 * 1000; // 25 min between routine rebalances
-const REBALANCE_MIN_FRAC = 0.03; // Ignore tiny rebalances < 3% of equity
+const RAMP_COOLDOWN_MS = 20 * 60 * 1000; // 20 min between ramp tranches
+const STEADY_COOLDOWN_MS = 4 * 60 * 60 * 1000; // 4 hours between routine rebalances
+const STALE_ORDER_MS = 240_000; // Cancel unfilled resting limit orders after 4 minutes
+const REBALANCE_MIN_FRAC = 0.15; // Ignore rebalances < 15% of equity (anti-churn fee control)
 const RAMP_MIN_FRAC = 0.015; // Smaller floor during day-1 ramp so 3rd tranche never stalls
 const REBALANCE_MIN_USD = 25;
-const MAX_HISTORY_POINTS = 180; // ~3 hours at 60s polling
+const SWAP_SCORE_MARGIN = 0.70; // Rank hysteresis z-score margin before replacing an incumbent leg
+const MAX_ORDERS_PER_UTC_DAY = 6; // Daily cap once MIN_FILLS_TARGET is reached
+const TRAIL_ARM_PCT = 0.018; // Arm leg-level trailing profit lock at +1.8% unrealized return
+const TRAIL_LOCK_GIVEBACK = 0.008; // Lock gains on 0.8% giveback from peak unrealized return
+const MAKER_FALLBACK_OFFSET = 0.0002; // 2 bps passive offset from markPx when BBO unavailable
+const MAX_HISTORY_POINTS = 180; // ~3 hours fallback at 60s polling
+const CANDLE_LOOKBACK_HOURS = 48;
+const CANDLES_REFRESH_MS = 10 * 60 * 1000;
 const INSTRUMENTS_REFRESH_MS = 30 * 60 * 1000;
 const FILLS_RECONCILE_MS = 5 * 60 * 1000;
 const TARGET_DAILY_VOL_SCALE = 0.03; // Dial gross down if avg cross-sectional daily vol spikes > 3%
@@ -57,6 +65,17 @@ const DEFAULT_SZ_DECIMALS = {
   AVAX: 2,
   LINK: 1,
   DOGE: 0,
+};
+
+const DEFAULT_PRICE_INCREMENTS = {
+  BTC: '1',
+  ETH: '0.1',
+  SOL: '0.01',
+  HYPE: '0.001',
+  SUI: '0.0001',
+  AVAX: '0.001',
+  LINK: '0.001',
+  DOGE: '0.00001',
 };
 
 function requiredEnv(names) {
@@ -101,6 +120,120 @@ export function assertPerpOrder(order) {
   if (hasQty === hasNotional) {
     throw new Error('Order must set exactly one of qty or notional');
   }
+  if (order.type !== 'limit' && order.type !== 'market') {
+    throw new Error(`Invalid order type=${String(order.type)}`);
+  }
+  if (order.type === 'limit') {
+    const lp = String(order.limit_price ?? '');
+    if (!/^\d+(\.\d+)?$/.test(lp) || !(Number(lp) > 0)) {
+      throw new Error(`Limit order missing valid positive decimal limit_price=${lp}`);
+    }
+  }
+}
+
+/** Count significant figures in a positive plain decimal string (no scientific notation). */
+export function countSigFigs(decStr) {
+  const s = String(decStr ?? '').trim();
+  if (!/^\d+(\.\d+)?$/.test(s)) return Infinity;
+  if (!s.includes('.')) {
+    const stripped = s.replace(/^0+/, '').replace(/0+$/, '');
+    return stripped.length || 1;
+  }
+  const [intPart, fracPart] = s.split('.');
+  const cleanInt = intPart.replace(/^0+/, '');
+  if (cleanInt.length > 0) {
+    return cleanInt.length + fracPart.length;
+  }
+  const cleanFrac = fracPart.replace(/^0+/, '');
+  return cleanFrac.length || 1;
+}
+
+/** True iff plain decimal string is a whole number OR has <= 5 significant figures (Hyperliquid rule). */
+export function isHyperliquidPriceValid(decStr) {
+  const s = String(decStr ?? '').trim();
+  if (!/^\d+(\.\d+)?$/.test(s) || !(Number(s) > 0)) return false;
+  if (!s.includes('.')) return true;
+  return countSigFigs(s) <= 5;
+}
+
+function formatPlainDecimal(value, maxDecimals) {
+  const d = Math.max(0, Math.min(10, maxDecimals));
+  const fixed = value.toFixed(d);
+  if (!fixed.includes('.')) return fixed;
+  return fixed.replace(/\.?0+$/, '');
+}
+
+/**
+ * Format a passive maker limit price obeying BOTH:
+ *  1. Exact multiple of instrument price_increment (tick size)
+ *  2. Hyperliquid rule: <= 5 significant figures OR whole number
+ * Passive rounding: 'buy' floors down, 'sell' ceils up.
+ */
+export function formatHyperliquidLimitPrice(price, priceIncrement, side = 'buy') {
+  const px = Number(price);
+  if (!Number.isFinite(px) || px <= 0) {
+    throw new Error(`Invalid limit price input: ${price}`);
+  }
+  const isBuy = side !== 'sell';
+  const tickNum = Number(priceIncrement);
+  const hasTick = Number.isFinite(tickNum) && tickNum > 0;
+  const tickDec = hasTick ? countIncrementDecimals(String(priceIncrement)) : 8;
+
+  // Determine the decimal precision that yields <= 5 sig figs (0 decimals for whole numbers >= 10000).
+  const mag = Math.floor(Math.log10(px));
+  const sigDec = px >= 10000 ? 0 : Math.max(0, 4 - mag);
+  const maxDec = hasTick ? Math.min(sigDec, tickDec) : sigDec;
+
+  const snapToTick = (rawVal, roundDown) => {
+    if (!hasTick) {
+      const scale = 10 ** maxDec;
+      const units = roundDown ? Math.floor(rawVal * scale + 1e-12) : Math.ceil(rawVal * scale - 1e-12);
+      return units / scale;
+    }
+    // Use integer arithmetic scaled by tickDec to avoid floating-point drift on non-power-of-10 ticks (e.g. 0.05, 0.25).
+    const scale = 10 ** tickDec;
+    const tickInt = Math.max(1, Math.round(tickNum * scale));
+    const rawInt = roundDown ? Math.floor(rawVal * scale + 1e-9) : Math.ceil(rawVal * scale - 1e-9);
+    const k = roundDown ? Math.floor(rawInt / tickInt) : Math.ceil(rawInt / tickInt);
+    return (k * tickInt) / scale;
+  };
+
+  // Start by rounding with the coarser of tick and 5-sig-fig step, then enforce both constraints strictly.
+  const sigStep = 10 ** -sigDec;
+  const effStep = hasTick ? Math.max(tickNum, sigStep) : sigStep;
+  let candidate = isBuy
+    ? Math.floor(px / effStep + 1e-12) * effStep
+    : Math.ceil(px / effStep - 1e-12) * effStep;
+
+  candidate = snapToTick(candidate, isBuy);
+
+  // Guard against edge cases where a non-power-of-10 tick produces 6 sig figs (e.g. 1234.75 on tick 0.25).
+  const stepDir = isBuy ? -1 : 1;
+  const searchStep = hasTick ? tickNum : sigStep;
+  for (let i = 0; i < 16; i++) {
+    if (candidate <= 0) {
+      candidate = hasTick ? tickNum : 10 ** -maxDec;
+      break;
+    }
+    const formatted = formatPlainDecimal(candidate, tickDec);
+    if (isHyperliquidPriceValid(formatted)) {
+      return formatted;
+    }
+    if (i < 8) {
+      candidate = snapToTick(candidate + stepDir * searchStep, isBuy);
+    } else {
+      const coarseStep = Math.max(sigStep, 1);
+      const nextGrid = isBuy
+        ? Math.floor(candidate / coarseStep) * coarseStep
+        : Math.ceil(candidate / coarseStep) * coarseStep;
+      candidate = Math.max(hasTick ? tickNum : 10 ** -maxDec, snapToTick(nextGrid, isBuy));
+    }
+  }
+
+  // Guaranteed whole-number fallback for large prices or tick-aligned fallback.
+  const whole = isBuy ? Math.max(1, Math.floor(px)) : Math.max(1, Math.ceil(px));
+  const alignedWhole = hasTick && tickNum >= 1 ? snapToTick(whole, isBuy) : whole;
+  return formatPlainDecimal(alignedWhole, hasTick && tickNum >= 1 ? 0 : tickDec);
 }
 
 function countIncrementDecimals(incStr) {
@@ -213,6 +346,8 @@ export async function fetchHyperliquidMarket(symbols) {
     const premium = Number(entry.ctx.premium ?? (oraclePx > 0 ? (markPx - oraclePx) / oraclePx : 0));
     const openInterest = Number(entry.ctx.openInterest ?? 0);
     const dayNtlVlm = Number(entry.ctx.dayNtlVlm ?? 0);
+    const impactBid = Array.isArray(entry.ctx.impactPxs) ? Number(entry.ctx.impactPxs[0] ?? 0) : 0;
+    const impactAsk = Array.isArray(entry.ctx.impactPxs) ? Number(entry.ctx.impactPxs[1] ?? 0) : 0;
     const szDecimals = Number.isInteger(entry.meta.szDecimals)
       ? entry.meta.szDecimals
       : (DEFAULT_SZ_DECIMALS[coin] ?? 2);
@@ -221,6 +356,8 @@ export async function fetchHyperliquidMarket(symbols) {
       symbol,
       coin,
       markPx,
+      bestBid: Number.isFinite(impactBid) && impactBid > 0 ? impactBid : null,
+      bestAsk: Number.isFinite(impactAsk) && impactAsk > 0 ? impactAsk : null,
       oraclePx: Number.isFinite(oraclePx) && oraclePx > 0 ? oraclePx : markPx,
       prevDayPx: Number.isFinite(prevDayPx) && prevDayPx > 0 ? prevDayPx : markPx,
       funding: Number.isFinite(funding) ? funding : 0,
@@ -228,6 +365,7 @@ export async function fetchHyperliquidMarket(symbols) {
       openInterestUsd: Number.isFinite(openInterest) ? openInterest * markPx : 0,
       dayNtlVlm: Number.isFinite(dayNtlVlm) ? dayNtlVlm : 0,
       szDecimals,
+      priceIncrement: DEFAULT_PRICE_INCREMENTS[coin] ?? null,
       minQty: 10 ** -szDecimals,
       tradable: true,
       shortable: true,
@@ -237,7 +375,83 @@ export async function fetchHyperliquidMarket(symbols) {
   return out;
 }
 
-/** Load instrument specs from predicted.gg (paginated) to obey exact min_qty & qty_increment. */
+/** Fetch live top-of-book BBO from Hyperliquid l2Book for exact passive maker pricing. */
+export async function fetchHyperliquidBbo(symbols) {
+  const bbo = new Map();
+  await Promise.all(
+    symbols.map(async (symbol) => {
+      const coin = coinFromSymbol(symbol);
+      if (!coin) return;
+      try {
+        const doc = await fetchJsonWithRetry(
+          HYPERLIQUID_INFO_URL,
+          {
+            method: 'POST',
+            headers: { accept: 'application/json', 'content-type': 'application/json' },
+            body: JSON.stringify({ type: 'l2Book', coin }),
+          },
+          2,
+        );
+        const bidPx = Number(doc?.levels?.[0]?.[0]?.px ?? 0);
+        const askPx = Number(doc?.levels?.[1]?.[0]?.px ?? 0);
+        if (Number.isFinite(bidPx) && bidPx > 0 && Number.isFinite(askPx) && askPx > 0) {
+          bbo.set(symbol, { bestBid: bidPx, bestAsk: askPx });
+        }
+      } catch {
+        // Graceful fallback to impactPxs / markPx offset handled by caller.
+      }
+    }),
+  );
+  return bbo;
+}
+
+/** Fetch last 48h of 1h candles from Hyperliquid candleSnapshot (cached per coin). */
+export async function fetchHyperliquidCandles(symbols, candleCache = new Map(), nowMs = Date.now()) {
+  const out = new Map();
+  const startTime = nowMs - CANDLE_LOOKBACK_HOURS * 3600 * 1000;
+  await Promise.all(
+    symbols.map(async (symbol) => {
+      const coin = coinFromSymbol(symbol);
+      if (!coin) return;
+      const cached = candleCache.get(coin);
+      if (cached && nowMs - cached.fetchedAt < CANDLES_REFRESH_MS && Array.isArray(cached.candles) && cached.candles.length >= 6) {
+        out.set(symbol, cached.candles);
+        return;
+      }
+      try {
+        const doc = await fetchJsonWithRetry(
+          HYPERLIQUID_INFO_URL,
+          {
+            method: 'POST',
+            headers: { accept: 'application/json', 'content-type': 'application/json' },
+            body: JSON.stringify({
+              type: 'candleSnapshot',
+              req: { coin, interval: '1h', startTime, endTime: nowMs },
+            }),
+          },
+          2,
+        );
+        if (Array.isArray(doc) && doc.length >= 2) {
+          const candles = doc
+            .map((c) => ({ t: Number(c.t), c: Number(c.c), h: Number(c.h), l: Number(c.l), o: Number(c.o) }))
+            .filter((c) => Number.isFinite(c.t) && Number.isFinite(c.c) && c.c > 0)
+            .sort((a, b) => a.t - b.t);
+          if (candles.length >= 2) {
+            candleCache.set(coin, { fetchedAt: nowMs, candles });
+            out.set(symbol, candles);
+          }
+        }
+      } catch {
+        if (cached?.candles?.length) {
+          out.set(symbol, cached.candles);
+        }
+      }
+    }),
+  );
+  return out;
+}
+
+/** Load instrument specs from predicted.gg (paginated) to obey exact tradable list, qty_increment, & price_increment. */
 async function refreshVenueInstruments(state) {
   const specs = new Map();
   let cursor = '';
@@ -254,11 +468,13 @@ async function refreshVenueInstruments(state) {
       if (!PERP_SYMBOL_RE.test(sym)) continue;
       specs.set(sym, {
         symbol: sym,
-        tradable: item.tradable !== false && item.close_only !== true && item.status === 'active',
+        tradable: item.tradable === true && item.close_only !== true && item.status === 'active',
         closeOnly: item.close_only === true,
         shortable: item.shortable !== false,
         minQty: Number(item.min_qty ?? 0) || 0,
         qtyDecimals: item.qty_increment ? countIncrementDecimals(item.qty_increment) : null,
+        priceIncrement: item.price_increment ? String(item.price_increment) : null,
+        priceDecimals: item.price_increment ? countIncrementDecimals(item.price_increment) : null,
         multiplier: Number(item.multiplier ?? 1) || 1,
       });
     }
@@ -267,6 +483,22 @@ async function refreshVenueInstruments(state) {
   }
   state.venueSpecs = specs;
   state.venueSpecsAt = Date.now();
+  const unsupported = state.symbols.filter((sym) => {
+    const spec = specs.get(sym);
+    return !spec || !spec.tradable;
+  });
+  const supported = state.symbols.filter((sym) => specs.get(sym)?.tradable === true);
+  if (unsupported.length > 0) {
+    console.log(
+      `[${new Date().toISOString()}] venue tradable filter: active=${supported.join(',') || 'none'} skipped=${unsupported.join(',')}`,
+    );
+  }
+}
+
+/** Return candidate symbols strictly intersected with tradable === true venue instruments when loaded. */
+export function filterTradableSymbols(candidateSymbols, venueSpecs) {
+  if (!venueSpecs || venueSpecs.size === 0) return candidateSymbols;
+  return candidateSymbols.filter((sym) => venueSpecs.get(sym)?.tradable === true);
 }
 
 function loadPersistentState(stateFile) {
@@ -279,7 +511,11 @@ function loadPersistentState(stateFile) {
     haltedDay: null,
     haltReason: null,
     estimatedFills: 0,
+    dailyOrderCount: 0,
     lastOrderAt: {},
+    openOrderSentAt: {},
+    legPeakPnlPct: {},
+    trailExitCooldownUntil: {},
     history: {},
   };
   if (!stateFile || !existsSync(stateFile)) return empty;
@@ -290,7 +526,11 @@ function loadPersistentState(stateFile) {
       ...parsed,
       seq: Math.max(nowSec, Number(parsed?.seq ?? 0) || 0),
       estimatedFills: Number(parsed?.estimatedFills ?? 0) || 0,
+      dailyOrderCount: Number(parsed?.dailyOrderCount ?? 0) || 0,
       lastOrderAt: parsed?.lastOrderAt && typeof parsed.lastOrderAt === 'object' ? parsed.lastOrderAt : {},
+      openOrderSentAt: parsed?.openOrderSentAt && typeof parsed.openOrderSentAt === 'object' ? parsed.openOrderSentAt : {},
+      legPeakPnlPct: parsed?.legPeakPnlPct && typeof parsed.legPeakPnlPct === 'object' ? parsed.legPeakPnlPct : {},
+      trailExitCooldownUntil: parsed?.trailExitCooldownUntil && typeof parsed.trailExitCooldownUntil === 'object' ? parsed.trailExitCooldownUntil : {},
       history: parsed?.history && typeof parsed.history === 'object' ? parsed.history : {},
     };
   } catch (err) {
@@ -367,8 +607,146 @@ function realizedVolatility(series, fallbackRet) {
   return clamp(Math.max(0.02, Math.abs(fallbackRet) * 0.85), 0.015, 0.15);
 }
 
-/** Compute funding-carry + short-horizon momentum composite scores & dollar-neutral targets. */
-export function computeTargetPortfolio({ market, pstate, equity, maxGrossLeverage, maxOrderFrac = HARD_MAX_ORDER_FRAC, venueSpecs }) {
+/** Compute 4h and 24h log returns + hourly-scaled daily vol from 1h candles (graceful null fallback). */
+function candleMetrics(candles, currentPx) {
+  if (!Array.isArray(candles) || candles.length < 5) return null;
+  const latest = candles[candles.length - 1];
+  const latestT = latest.t;
+  const findCloseAtOrBefore = (targetT) => {
+    let best = null;
+    for (let i = candles.length - 1; i >= 0; i--) {
+      if (candles[i].t <= targetT) {
+        best = candles[i];
+        break;
+      }
+    }
+    return best;
+  };
+  const c4 = findCloseAtOrBefore(latestT - 4 * 3600 * 1000);
+  const c24 = findCloseAtOrBefore(latestT - 24 * 3600 * 1000) ?? candles[0];
+  const pxNow = currentPx > 0 ? currentPx : latest.c;
+  const ret4h = c4 && c4.c > 0 ? Math.log(pxNow / c4.c) : null;
+  const ret24h = c24 && c24.c > 0 && latestT - c24.t >= 12 * 3600 * 1000 ? Math.log(pxNow / c24.c) : null;
+
+  const rets = [];
+  for (let i = Math.max(1, candles.length - 48); i < candles.length; i++) {
+    const p0 = candles[i - 1].c;
+    const p1 = candles[i].c;
+    if (p0 > 0 && p1 > 0) rets.push(Math.log(p1 / p0));
+  }
+  let dailyVol = null;
+  if (rets.length >= 6) {
+    const mean = rets.reduce((a, b) => a + b, 0) / rets.length;
+    const variance = rets.reduce((a, b) => a + (b - mean) ** 2, 0) / rets.length;
+    const dv = Math.sqrt(variance) * Math.sqrt(24);
+    if (Number.isFinite(dv) && dv > 0) {
+      dailyVol = clamp(dv, 0.012, 0.20);
+    }
+  }
+  return { ret4h, ret24h, dailyVol, candleCount: candles.length };
+}
+
+/**
+ * Select top-k longs and bottom-k shorts with rank hysteresis so incumbent legs are
+ * only swapped out when a challenger clears SWAP_SCORE_MARGIN (z-score).
+ * Tiny dust positions (< 2% of equity) do not lock up a hysteresis slot.
+ */
+function selectLegsWithHysteresis(scored, k, positions = new Map(), equity = 0) {
+  const activeK = Math.min(k, Math.floor(scored.length / 2));
+  if (activeK <= 0) return { selLongs: [], selShorts: [] };
+
+  const minIncumbentUsd = equity > 0 ? equity * 0.02 : 0;
+  const isMaterialIncumbent = (sym, pos) => {
+    if (!pos || !Number.isFinite(pos.qty) || pos.qty === 0) return false;
+    if (minIncumbentUsd <= 0) return true;
+    const item = scored.find((s) => s.symbol === sym);
+    const px = Number.isFinite(pos.markPrice) && pos.markPrice > 0 ? pos.markPrice : (item?.markPx ?? 0);
+    return px > 0 ? Math.abs(pos.qty * px) >= minIncumbentUsd : true;
+  };
+
+  const bySymbol = new Map(scored.map((s) => [s.symbol, s]));
+  const incumbentLongs = [];
+  const incumbentShorts = [];
+  for (const [sym, pos] of positions.entries()) {
+    const item = bySymbol.get(sym);
+    if (!item || !isMaterialIncumbent(sym, pos)) continue;
+    if (pos.qty > 0) incumbentLongs.push(item);
+    else if (pos.qty < 0 && item.shortAllowed) incumbentShorts.push(item);
+  }
+  incumbentLongs.sort((a, b) => b.score - a.score);
+  incumbentShorts.sort((a, b) => a.score - b.score);
+
+  // Select longs (higher score is better).
+  const selLongs = incumbentLongs.slice(0, activeK);
+  const longSet = new Set(selLongs.map((x) => x.symbol));
+  const longChallengers = scored.filter((x) => !longSet.has(x.symbol));
+  let chIdx = 0;
+  // Fill empty long slots first.
+  while (selLongs.length < activeK && chIdx < longChallengers.length) {
+    const next = longChallengers[chIdx++];
+    selLongs.push(next);
+    longSet.add(next.symbol);
+  }
+  // Consider replacing weakest incumbent long only if best challenger beats it by > SWAP_SCORE_MARGIN.
+  selLongs.sort((a, b) => b.score - a.score);
+  for (let i = selLongs.length - 1; i >= 0 && chIdx < longChallengers.length; i--) {
+    const inc = selLongs[i];
+    const isIncumbent = (positions.get(inc.symbol)?.qty ?? 0) > 0;
+    if (!isIncumbent) continue;
+    const ch = longChallengers[chIdx];
+    if (ch && ch.score > inc.score + SWAP_SCORE_MARGIN) {
+      longSet.delete(inc.symbol);
+      longSet.add(ch.symbol);
+      selLongs[i] = ch;
+      chIdx += 1;
+    }
+  }
+
+  // Select shorts (lower score is better, non-overlapping with longs, shortable only).
+  const selShorts = incumbentShorts.filter((x) => !longSet.has(x.symbol)).slice(0, activeK);
+  const shortSet = new Set(selShorts.map((x) => x.symbol));
+  const shortChallengers = scored
+    .filter((x) => !longSet.has(x.symbol) && !shortSet.has(x.symbol) && x.shortAllowed)
+    .sort((a, b) => a.score - b.score);
+  let shIdx = 0;
+  while (selShorts.length < activeK && shIdx < shortChallengers.length) {
+    const next = shortChallengers[shIdx++];
+    selShorts.push(next);
+    shortSet.add(next.symbol);
+  }
+  selShorts.sort((a, b) => a.score - b.score);
+  for (let i = selShorts.length - 1; i >= 0 && shIdx < shortChallengers.length; i--) {
+    const inc = selShorts[i];
+    const isIncumbent = (positions.get(inc.symbol)?.qty ?? 0) < 0;
+    if (!isIncumbent) continue;
+    const ch = shortChallengers[shIdx];
+    if (ch && ch.score < inc.score - SWAP_SCORE_MARGIN) {
+      shortSet.delete(inc.symbol);
+      shortSet.add(ch.symbol);
+      selShorts[i] = ch;
+      shIdx += 1;
+    }
+  }
+
+  const finalK = Math.min(selLongs.length, selShorts.length);
+  return {
+    selLongs: selLongs.slice(0, finalK),
+    selShorts: selShorts.slice(0, finalK),
+  };
+}
+
+/** Compute funding-carry + 1h-candle vol-adjusted momentum scores & dollar-neutral targets. */
+export function computeTargetPortfolio({
+  market,
+  pstate,
+  equity,
+  maxGrossLeverage,
+  maxOrderFrac = HARD_MAX_ORDER_FRAC,
+  venueSpecs,
+  candlesBySymbol = new Map(),
+  positions = new Map(),
+  nowMs = Date.now(),
+}) {
   const activeSymbols = [];
   const rawFundingCarry = new Map();
   const rawPremiumCarry = new Map();
@@ -378,20 +756,25 @@ export function computeTargetPortfolio({ market, pstate, equity, maxGrossLeverag
 
   for (const [symbol, m] of market.entries()) {
     const spec = venueSpecs?.get(symbol);
-    if (spec && !spec.tradable) continue;
+    if (venueSpecs && venueSpecs.size > 0 && (!spec || !spec.tradable)) continue;
     if (m.dayNtlVlm < 250_000) continue; // Liquid perps only
 
-    const series = pstate.history[symbol] ?? [];
-    const ret15m = logReturnLookback(series, 15 * 60 * 1000, m.prevDayPx, m.markPx);
-    const ret60m = logReturnLookback(series, 60 * 60 * 1000, m.prevDayPx, m.markPx);
-    const ret24h = m.prevDayPx > 0 ? Math.log(m.markPx / m.prevDayPx) : 0;
-    const dailyVol = realizedVolatility(series, ret24h);
+    // Skip legs cooling down from a recent trailing profit lock exit (unless already holding).
+    const posQty = positions.get(symbol)?.qty ?? 0;
+    const trailCd = Number(pstate?.trailExitCooldownUntil?.[symbol] ?? 0);
+    if (posQty === 0 && trailCd > nowMs) continue;
+
+    const series = pstate?.history?.[symbol] ?? [];
+    const cm = candleMetrics(candlesBySymbol?.get(symbol), m.markPx);
+    const ret4h = cm?.ret4h ?? logReturnLookback(series, 4 * 60 * 60 * 1000, m.prevDayPx, m.markPx);
+    const ret24h = cm?.ret24h ?? (m.prevDayPx > 0 ? Math.log(m.markPx / m.prevDayPx) : 0);
+    const dailyVol = cm?.dailyVol ?? realizedVolatility(series, ret24h);
 
     // Separate carry components so both are cleanly standardized across the universe.
     const fundingCarry = -m.funding * 24 * 365;
     const premiumCarry = -m.premium;
-    // Momentum blend: emphasize recent 15m/60m drift with 24h anchor, dampened by vol.
-    const rawDrift = 0.40 * ret60m + 0.35 * ret15m + 0.25 * ret24h;
+    // Historical 1h candle momentum: balanced 4h + 24h returns, vol-adjusted with exhaustion dampener.
+    const rawDrift = 0.50 * ret4h + 0.50 * ret24h;
     const exhaustionDamp = Math.abs(ret24h) > 0.12 ? 0.55 : 1.0;
     const riskAdjMom = (rawDrift / dailyVol) * exhaustionDamp;
 
@@ -406,10 +789,10 @@ export function computeTargetPortfolio({ market, pstate, equity, maxGrossLeverag
       fundingHr: m.funding,
       fundingAprPct: m.funding * 24 * 365 * 100,
       premiumBps: m.premium * 10_000,
-      ret15mPct: ret15m * 100,
-      ret60mPct: ret60m * 100,
+      ret4hPct: ret4h * 100,
       ret24hPct: ret24h * 100,
       dailyVolPct: dailyVol * 100,
+      signalSource: cm ? `candles_1h(${cm.candleCount})` : 'rolling_fallback',
     });
   }
 
@@ -441,14 +824,10 @@ export function computeTargetPortfolio({ market, pstate, equity, maxGrossLeverag
   let estNetCarryAprPct = 0;
   if (scored.length >= 2) {
     const k = Math.min(TARGET_LEGS_PER_SIDE, Math.floor(scored.length / 2));
-    const longs = scored.slice(0, k);
-    const longSet = new Set(longs.map((x) => x.symbol));
-    const shortPool = scored.filter((x) => !longSet.has(x.symbol) && x.shortAllowed);
-    const activeK = Math.min(longs.length, shortPool.length);
+    const { selLongs, selShorts } = selectLegsWithHysteresis(scored, k, positions, equity);
+    const activeK = Math.min(selLongs.length, selShorts.length);
 
     if (activeK > 0) {
-      const selLongs = longs.slice(0, activeK);
-      const selShorts = shortPool.slice(-activeK);
       const selectedVols = [...selLongs, ...selShorts].map((x) => x.vol);
       const avgVol = selectedVols.reduce((a, b) => a + b, 0) / selectedVols.length;
       const volScalar = avgVol > TARGET_DAILY_VOL_SCALE ? clamp(TARGET_DAILY_VOL_SCALE / avgVol, 0.45, 1.0) : 1.0;
@@ -503,6 +882,7 @@ function updateCircuitBreakers(pstate, equity, nowMs) {
     pstate.dayOpenEquity = equity;
     pstate.haltedDay = null;
     pstate.haltReason = null;
+    pstate.dailyOrderCount = 0;
   }
   if (pstate.dayOpenEquity === null || pstate.dayOpenEquity <= 0) {
     pstate.dayOpenEquity = equity;
@@ -532,48 +912,119 @@ function updateCircuitBreakers(pstate, equity, nowMs) {
   };
 }
 
+/** Track leg-level peak unrealized return % and return symbols triggered for trailing profit lock exit. */
+export function evaluateTrailingProfitLocks(pstate, positions, market) {
+  if (!pstate.legPeakPnlPct || typeof pstate.legPeakPnlPct !== 'object') {
+    pstate.legPeakPnlPct = {};
+  }
+  const triggered = new Set();
+  const heldSymbols = new Set();
+
+  for (const [symbol, pos] of positions.entries()) {
+    if (!pos || !Number.isFinite(pos.qty) || pos.qty === 0) continue;
+    heldSymbols.add(symbol);
+    const m = market.get(symbol);
+    const markPx = Number.isFinite(pos.markPrice) && pos.markPrice > 0 ? pos.markPrice : (m?.markPx ?? 0);
+    const avgCost = Number.isFinite(pos.avgCost) && pos.avgCost > 0 ? pos.avgCost : 0;
+    if (!(markPx > 0) || !(avgCost > 0)) continue;
+
+    const unrealPct = pos.qty > 0
+      ? (markPx - avgCost) / avgCost
+      : (avgCost - markPx) / avgCost;
+    const prevPeak = Number(pstate.legPeakPnlPct[symbol] ?? unrealPct);
+    const peak = Math.max(prevPeak, unrealPct);
+    pstate.legPeakPnlPct[symbol] = peak;
+
+    if (peak >= TRAIL_ARM_PCT && unrealPct <= peak - TRAIL_LOCK_GIVEBACK) {
+      triggered.add(symbol);
+    }
+  }
+
+  for (const sym of Object.keys(pstate.legPeakPnlPct)) {
+    if (!heldSymbols.has(sym)) {
+      delete pstate.legPeakPnlPct[sym];
+    }
+  }
+  return triggered;
+}
+
+/** Compute passive maker limit price anchored at Hyperliquid BBO (or +/- 2 bps mark fallback). */
+function pickPassiveLimitPrice({ side, marketQuote, bboQuote, priceIncrement }) {
+  const bestBid = bboQuote?.bestBid ?? marketQuote.bestBid;
+  const bestAsk = bboQuote?.bestAsk ?? marketQuote.bestAsk;
+  let anchor;
+  if (side === 'buy') {
+    anchor = Number.isFinite(bestBid) && bestBid > 0
+      ? bestBid
+      : marketQuote.markPx * (1 - MAKER_FALLBACK_OFFSET);
+  } else {
+    anchor = Number.isFinite(bestAsk) && bestAsk > 0
+      ? bestAsk
+      : marketQuote.markPx * (1 + MAKER_FALLBACK_OFFSET);
+  }
+  return formatHyperliquidLimitPrice(anchor, priceIncrement, side);
+}
+
 function buildOrderPlan({
   targets,
   positions,
   market,
+  bboBySymbol = new Map(),
+  openOrdersBySymbol = new Map(),
   venueSpecs,
   pstate,
   equity,
   commit8,
   maxOrderFrac,
   halted,
+  trailingStops = new Set(),
   nowMs,
-  dryRun,
 }) {
   const orders = [];
   const allSymbols = new Set([...targets.keys(), ...positions.keys()]);
   const rampMode = !halted && pstate.estimatedFills < MIN_FILLS_TARGET;
   const maxOrderNotional = equity * clamp(maxOrderFrac, 0.02, HARD_MAX_ORDER_FRAC);
   const minDelta = Math.max(REBALANCE_MIN_USD, equity * (rampMode ? RAMP_MIN_FRAC : REBALANCE_MIN_FRAC));
+  let plannedToday = Number(pstate.dailyOrderCount ?? 0);
+  const capEnforced = !rampMode && pstate.estimatedFills >= MIN_FILLS_TARGET;
 
   for (const symbol of allSymbols) {
     if (!PERP_SYMBOL_RE.test(symbol)) continue;
     const m = market.get(symbol);
     if (!m) continue;
     const spec = venueSpecs?.get(symbol);
+    const pos = positions.get(symbol) ?? { qty: 0, qtyText: '0' };
+    const absHeldQty = Math.abs(pos.qty);
+
+    // Strict tradable symbol intersection: never submit orders for unlisted symbols.
+    if (venueSpecs && venueSpecs.size > 0 && !spec && absHeldQty === 0) continue;
+
+    // Avoid duplicate resting open orders on the same symbol (except emergency circuit-breaker flatten).
+    const isEmergencyClose = halted && absHeldQty > 0;
+    if (!isEmergencyClose && openOrdersBySymbol.has(symbol)) continue;
+
     const qtyDecimals = spec?.qtyDecimals ?? m.szDecimals;
+    const priceIncrement = spec?.priceIncrement ?? m.priceIncrement ?? DEFAULT_PRICE_INCREMENTS[m.coin] ?? null;
     const minQty = Math.max(spec?.minQty ?? 0, m.minQty);
     const mult = spec?.multiplier ?? m.multiplier ?? 1;
     const unitValue = m.markPx * mult;
     if (!(unitValue > 0)) continue;
 
-    const pos = positions.get(symbol) ?? { qty: 0, qtyText: '0' };
-    const absHeldQty = Math.abs(pos.qty);
+    const isTrailingStop = !halted && absHeldQty > 0 && trailingStops.has(symbol);
     const currentNotional = pos.qty * unitValue;
-    const targetNotional = halted ? 0 : (targets.get(symbol) ?? 0);
+    const targetNotional = halted || isTrailingStop ? 0 : (targets.get(symbol) ?? 0);
 
     const lastAt = Number(pstate.lastOrderAt[symbol] ?? 0);
     const cooldownMs = rampMode ? RAMP_COOLDOWN_MS : STEADY_COOLDOWN_MS;
-    const isEmergencyClose = halted && absHeldQty > 0;
     const isSignFlip = absHeldQty > 0 && targetNotional !== 0 && Math.sign(pos.qty) !== Math.sign(targetNotional);
     const isFullClose = absHeldQty > 0 && (targetNotional === 0 || isSignFlip);
 
-    if (!isEmergencyClose && !isFullClose && nowMs - lastAt < cooldownMs) {
+    // Enforce daily order cap on routine orders once MIN_FILLS_TARGET is met.
+    if (capEnforced && !isEmergencyClose && !isTrailingStop && plannedToday >= MAX_ORDERS_PER_UTC_DAY) {
+      continue;
+    }
+
+    if (!isEmergencyClose && !isTrailingStop && !isFullClose && nowMs - lastAt < cooldownMs) {
       continue;
     }
 
@@ -581,19 +1032,41 @@ function buildOrderPlan({
       // Exact close using held quantity string (positive) + position_effect: "close".
       const closeQtyText = pos.qtyText.replace(/^-/, '');
       if (!(Number(closeQtyText) > 0)) continue;
+      const side = pos.qty > 0 ? 'sell' : 'buy';
       pstate.seq += 1;
       const order = {
         client_order_id: `mf1.${commit8}.${pstate.seq}`,
         symbol,
         asset_class: ASSET_CLASS,
-        side: pos.qty > 0 ? 'sell' : 'buy',
-        type: 'market',
+        side,
+        type: isEmergencyClose ? 'market' : 'limit',
         qty: closeQtyText,
         position_effect: 'close',
         time_in_force: TIME_IN_FORCE,
       };
+      if (!isEmergencyClose) {
+        order.limit_price = pickPassiveLimitPrice({
+          side,
+          marketQuote: m,
+          bboQuote: bboBySymbol.get(symbol),
+          priceIncrement,
+        });
+      }
       assertPerpOrder(order);
-      orders.push({ order, reason: halted ? 'circuit_breaker_flatten' : isSignFlip ? 'flip_close_first' : 'exit_flat', targetNotional, currentNotional, markPx: m.markPx });
+      plannedToday += 1;
+      orders.push({
+        order,
+        reason: isEmergencyClose
+          ? 'circuit_breaker_flatten'
+          : isTrailingStop
+            ? 'trailing_profit_lock'
+            : isSignFlip
+              ? 'flip_close_first'
+              : 'exit_flat',
+        targetNotional,
+        currentNotional,
+        markPx: m.markPx,
+      });
       continue;
     }
 
@@ -620,16 +1093,25 @@ function buildOrderPlan({
 
     // Only allow opens on tradable symbols (close_only can only reduce).
     const isIncreasing = Math.abs(currentNotional + stepNotional) > Math.abs(currentNotional);
-    if (isIncreasing && spec && !spec.tradable) continue;
+    if (isIncreasing && venueSpecs && venueSpecs.size > 0 && (!spec || !spec.tradable)) continue;
     if (stepNotional < 0 && isIncreasing && spec && !spec.shortable) continue;
+
+    const side = stepNotional > 0 ? 'buy' : 'sell';
+    const limitPrice = pickPassiveLimitPrice({
+      side,
+      marketQuote: m,
+      bboQuote: bboBySymbol.get(symbol),
+      priceIncrement,
+    });
 
     pstate.seq += 1;
     const order = {
       client_order_id: `mf1.${commit8}.${pstate.seq}`,
       symbol,
       asset_class: ASSET_CLASS,
-      side: stepNotional > 0 ? 'buy' : 'sell',
-      type: 'market',
+      side,
+      type: 'limit',
+      limit_price: limitPrice,
       qty: qtyStr,
       time_in_force: TIME_IN_FORCE,
     };
@@ -637,12 +1119,14 @@ function buildOrderPlan({
       order.position_effect = 'close';
     }
     assertPerpOrder(order);
+    plannedToday += 1;
     orders.push({
       order,
       reason: rampMode ? 'day1_ramp_tranche' : isIncreasing ? 'rebalance_add' : 'rebalance_trim',
       targetNotional,
       currentNotional,
       markPx: m.markPx,
+      limitPrice,
       notionalUsd: Number(qtyStr) * unitValue,
     });
   }
@@ -664,7 +1148,11 @@ function parseCliArgs(argv) {
 
 async function runDryRun(config, pstate) {
   const nowMs = Date.now();
-  const market = await fetchHyperliquidMarket(config.symbols);
+  const [market, candlesBySymbol, bboBySymbol] = await Promise.all([
+    fetchHyperliquidMarket(config.symbols),
+    fetchHyperliquidCandles(config.symbols, config.candleCache, nowMs),
+    fetchHyperliquidBbo(config.symbols),
+  ]);
   if (market.size < 2) {
     throw new Error(`Insufficient live Hyperliquid perp quotes: got ${market.size}`);
   }
@@ -678,29 +1166,36 @@ async function runDryRun(config, pstate) {
     maxGrossLeverage: config.maxGrossLeverage,
     maxOrderFrac: config.maxOrderFrac,
     venueSpecs: null,
+    candlesBySymbol,
+    positions: new Map(),
+    nowMs,
   });
   const plan = buildOrderPlan({
     targets,
     positions: new Map(),
     market,
+    bboBySymbol,
+    openOrdersBySymbol: new Map(),
     venueSpecs: null,
     pstate,
     equity,
     commit8: config.commit8,
     maxOrderFrac: config.maxOrderFrac,
     halted: breaker.halted,
+    trailingStops: new Set(),
     nowMs,
-    dryRun: true,
   });
 
   const longSum = [...targets.values()].filter((v) => v > 0).reduce((a, b) => a + b, 0);
   const shortSum = [...targets.values()].filter((v) => v < 0).reduce((a, b) => a + b, 0);
   const summary = {
-    mode: 'dry-run',
+    mode: 'dry-run-v2-maker',
     timestamp: new Date(nowMs).toISOString(),
     equity,
     symbolsQueried: config.symbols.length,
     symbolsQuoted: market.size,
+    candleFeedsLoaded: candlesBySymbol.size,
+    bboFeedsLoaded: bboBySymbol.size,
     longNotional: Number(longSum.toFixed(2)),
     shortNotional: Number(shortSum.toFixed(2)),
     netNotional: Number((longSum + shortSum).toFixed(2)),
@@ -708,25 +1203,81 @@ async function runDryRun(config, pstate) {
     effectiveGrossTarget: Number(effectiveGross.toFixed(4)),
     estNetCarryAprPct: Number(estNetCarryAprPct.toFixed(2)),
     perpGuardPassed: plan.every((p) => PERP_SYMBOL_RE.test(p.order.symbol) && p.order.asset_class === ASSET_CLASS),
+    allOrdersMakerLimit: plan.every((p) => p.order.type === 'limit' && isHyperliquidPriceValid(p.order.limit_price)),
     circuitBreaker: breaker,
     ranking: scored.map((s) => ({
       symbol: s.symbol,
       markPx: s.markPx,
       fundingAprPct: Number(s.fundingAprPct.toFixed(2)),
       premiumBps: Number(s.premiumBps.toFixed(2)),
+      ret4hPct: Number(s.ret4hPct.toFixed(2)),
       ret24hPct: Number(s.ret24hPct.toFixed(2)),
       dailyVolPct: Number(s.dailyVolPct.toFixed(2)),
+      signalSource: s.signalSource,
       score: Number(s.score.toFixed(3)),
       targetNotional: Number((targets.get(s.symbol) ?? 0).toFixed(2)),
     })),
     plannedOrders: plan.map((p) => ({
       reason: p.reason,
       order: p.order,
-      estNotionalUsd: Number((Number(p.order.qty) * p.markPx).toFixed(2)),
-      equityPct: Number(((Number(p.order.qty) * p.markPx) / equity * 100).toFixed(2)),
+      estNotionalUsd: Number((Number(p.order.qty) * Number(p.order.limit_price ?? p.markPx)).toFixed(2)),
+      equityPct: Number(((Number(p.order.qty) * Number(p.order.limit_price ?? p.markPx)) / equity * 100).toFixed(2)),
     })),
   };
   console.log(JSON.stringify(summary, null, 2));
+}
+
+/** Cancel stale unfilled resting limit orders (age >= STALE_ORDER_MS) or all open orders when halted. */
+async function manageOpenOrders(config, pstate, nowMs, halted) {
+  const activeBySymbol = new Map();
+  let items = [];
+  try {
+    const res = await apiJson(config.baseUrl, config.apiKey, '/v1/orders?status=open&limit=200');
+    items = Array.isArray(res.items) ? res.items : [];
+  } catch (err) {
+    console.warn(`[${new Date().toISOString()}] open orders fetch skipped: ${err.message}`);
+    return activeBySymbol;
+  }
+
+  const seenIds = new Set();
+  for (const ord of items) {
+    const sym = String(ord.symbol ?? '');
+    if (!PERP_SYMBOL_RE.test(sym)) continue;
+    const id = String(ord.id ?? '');
+    if (!id) continue;
+    seenIds.add(id);
+
+    const parsedTs = Date.parse(String(ord.accepted_at ?? ord.updated_at ?? ''));
+    const trackedTs = Number(pstate.openOrderSentAt?.[id] ?? 0);
+    const bornMs = Number.isFinite(parsedTs) && parsedTs > 0
+      ? parsedTs
+      : (trackedTs > 0 ? trackedTs : nowMs);
+    pstate.openOrderSentAt[id] = bornMs;
+    const ageMs = nowMs - bornMs;
+
+    if (halted || ageMs >= STALE_ORDER_MS) {
+      try {
+        await apiJson(config.baseUrl, config.apiKey, `/v1/orders/${encodeURIComponent(id)}`, { method: 'DELETE' }, 2);
+        delete pstate.openOrderSentAt[id];
+        console.log(
+          `[${new Date().toISOString()}] cancelled ${halted ? 'cb_halt' : 'stale'} open order id=${id} symbol=${sym} age_s=${Math.round(ageMs / 1000)}`,
+        );
+      } catch (err) {
+        console.warn(`[${new Date().toISOString()}] cancel failed id=${id} symbol=${sym}: ${err.message}`);
+        activeBySymbol.set(sym, ord);
+      }
+      continue;
+    }
+
+    activeBySymbol.set(sym, ord);
+  }
+
+  for (const id of Object.keys(pstate.openOrderSentAt)) {
+    if (!seenIds.has(id)) {
+      delete pstate.openOrderSentAt[id];
+    }
+  }
+  return activeBySymbol;
 }
 
 /** Reconcile local perp fill counter with live predicted.gg /v1/fills endpoint. */
@@ -760,29 +1311,49 @@ async function stepLive(config, pstate) {
     await reconcileFillsCount(config, pstate);
   }
 
-  const [account, posList, market] = await Promise.all([
+  const tradableCandidates = filterTradableSymbols(config.symbols, config.venueSpecs);
+  const [account, posList] = await Promise.all([
     apiJson(config.baseUrl, config.apiKey, '/v1/account'),
     apiJson(config.baseUrl, config.apiKey, '/v1/positions'),
-    fetchHyperliquidMarket(config.symbols),
   ]);
 
   const equity = Number(account.equity ?? 0);
   if (!Number.isFinite(equity) || equity <= 0) {
     throw new Error('Account equity unavailable or non-positive');
   }
-  if (market.size < 2) {
-    console.warn(`[${new Date().toISOString()}] insufficient Hyperliquid quotes (${market.size}), skipping tick`);
-    return;
-  }
 
   const positions = new Map();
+  const heldSymbols = [];
   for (const p of posList.items ?? []) {
     const sym = String(p.symbol ?? '');
     if (!PERP_SYMBOL_RE.test(sym)) continue;
+    const qtyNum = Number(p.qty ?? 0);
+    if (!Number.isFinite(qtyNum) || qtyNum === 0) continue;
+    heldSymbols.push(sym);
     positions.set(sym, {
-      qty: Number(p.qty ?? 0),
+      qty: qtyNum,
       qtyText: String(p.qty ?? '0'),
+      avgCost: Number(p.avg_cost ?? 0) || 0,
+      markPrice: Number(p.mark_price ?? 0) || 0,
+      unrealizedPnl: Number(p.unrealized_pnl ?? 0) || 0,
     });
+  }
+
+  const querySymbols = [...new Set([...tradableCandidates, ...heldSymbols])];
+  if (querySymbols.length === 0) {
+    console.warn(`[${new Date().toISOString()}] no tradable crypto perps after venue intersection, skipping tick`);
+    return;
+  }
+
+  const [market, candlesBySymbol, bboBySymbol] = await Promise.all([
+    fetchHyperliquidMarket(querySymbols),
+    fetchHyperliquidCandles(tradableCandidates, config.candleCache, nowMs),
+    fetchHyperliquidBbo(querySymbols),
+  ]);
+
+  if (market.size < 2 && heldSymbols.length === 0) {
+    console.warn(`[${new Date().toISOString()}] insufficient Hyperliquid quotes (${market.size}), skipping tick`);
+    return;
   }
 
   updatePriceHistory(pstate, market, nowMs, config.pollSec);
@@ -791,6 +1362,9 @@ async function stepLive(config, pstate) {
     console.warn(`[${new Date().toISOString()}] CIRCUIT BREAKER ACTIVE (${breaker.haltReason}) — flattening`);
   }
 
+  const openOrdersBySymbol = await manageOpenOrders(config, pstate, nowMs, breaker.halted);
+  const trailingStops = breaker.halted ? new Set() : evaluateTrailingProfitLocks(pstate, positions, market);
+
   const { targets } = computeTargetPortfolio({
     market,
     pstate,
@@ -798,20 +1372,25 @@ async function stepLive(config, pstate) {
     maxGrossLeverage: config.maxGrossLeverage,
     maxOrderFrac: config.maxOrderFrac,
     venueSpecs: config.venueSpecs,
+    candlesBySymbol,
+    positions,
+    nowMs,
   });
 
   const plan = buildOrderPlan({
     targets,
     positions,
     market,
+    bboBySymbol,
+    openOrdersBySymbol,
     venueSpecs: config.venueSpecs,
     pstate,
     equity,
     commit8: config.commit8,
     maxOrderFrac: config.maxOrderFrac,
     halted: breaker.halted,
+    trailingStops,
     nowMs,
-    dryRun: false,
   });
 
   savePersistentState(config.stateFile, pstate);
@@ -828,19 +1407,35 @@ async function stepLive(config, pstate) {
         3,
       );
     } catch (err) {
-      console.error(`[${new Date().toISOString()}] ${item.order.symbol} refused (${item.order.client_order_id}): ${err.message}`);
+      const msg = String(err?.message ?? '');
+      if (msg.includes('unknown_symbol') || msg.includes('not_tradable')) {
+        const spec = config.venueSpecs?.get(item.order.symbol);
+        if (spec) spec.tradable = false;
+        config.venueSpecsAt = 0; // Force instruments refresh on next tick
+      }
+      console.error(`[${new Date().toISOString()}] ${item.order.symbol} refused (${item.order.client_order_id}): ${msg}`);
       continue;
     }
-    pstate.lastOrderAt[item.order.symbol] = Date.now();
+    const orderId = accepted.receipt?.order_id ?? accepted.order?.id ?? '';
     const status = accepted.order?.status ?? 'accepted';
+    const tsNow = Date.now();
+    pstate.lastOrderAt[item.order.symbol] = tsNow;
+    pstate.dailyOrderCount = Number(pstate.dailyOrderCount ?? 0) + 1;
+    if (item.reason === 'trailing_profit_lock') {
+      pstate.trailExitCooldownUntil[item.order.symbol] = tsNow + STEADY_COOLDOWN_MS;
+      delete pstate.legPeakPnlPct[item.order.symbol];
+    }
+    if (orderId && (status === 'accepted' || status === 'new' || status === 'open' || status === 'partially_filled')) {
+      pstate.openOrderSentAt[orderId] = tsNow;
+    }
     if (status === 'filled' || status === 'partially_filled') {
       pstate.estimatedFills += 1;
     }
     savePersistentState(config.stateFile, pstate);
-    const orderId = accepted.receipt?.order_id ?? accepted.order?.id ?? '';
+    const pxInfo = item.order.limit_price ? ` @${item.order.limit_price}` : ' @market';
     console.log(
-      `[${new Date().toISOString()}] ${item.order.side} ${item.order.qty} ${item.order.symbol} ` +
-        `reason=${item.reason} id=${item.order.client_order_id} order=${orderId} status=${status}`,
+      `[${new Date().toISOString()}] ${item.order.side} ${item.order.qty} ${item.order.symbol}${pxInfo} ` +
+        `type=${item.order.type} reason=${item.reason} id=${item.order.client_order_id} order=${orderId} status=${status}`,
     );
   }
 }
@@ -886,6 +1481,7 @@ async function main() {
     venueSpecs: null,
     venueSpecsAt: 0,
     fillsReconciledAt: 0,
+    candleCache: new Map(),
   };
   const pstate = loadPersistentState(stateFile);
 
